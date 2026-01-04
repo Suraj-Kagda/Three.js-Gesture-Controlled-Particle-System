@@ -1,0 +1,8 @@
+{
+  "name": "Gemini Kinetic Particles",
+  "description": "A real-time 3D particle system controlled by hand gestures via the Gemini Live API. Shape-shift between hearts, galaxies, and flowers using your camera.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone"
+  ]
+}
