@@ -19,10 +19,10 @@ const ThreeFog = 'fog' as any;
 
 // --- Configuration ---
 const PARTICLE_RADIUS = 0.15;
-const COLLISION_RADIUS = PARTICLE_RADIUS * 2.2; // Slightly larger for easier collisions
+const COLLISION_RADIUS = PARTICLE_RADIUS * 2.0; 
 const OBSTACLE_RADIUS = 2.5;
 const FLOOR_LEVEL = -5.0;
-const HASH_TABLE_SIZE = 4096; // Power of 2
+const HASH_TABLE_SIZE = 4096; 
 const CELL_SIZE = 1.0;
 
 // --- Math Helpers for Shapes ---
@@ -130,12 +130,16 @@ const Particles = ({ currentState }: { currentState: ParticleState }) => {
 
   // Physics State Arrays
   const positions = useMemo(() => new Float32Array(INITIAL_PARTICLE_COUNT * 3), []);
-  const velocities = useMemo(() => new Float32Array(INITIAL_PARTICLE_COUNT * 3), []); // vx, vy, vz
+  const velocities = useMemo(() => new Float32Array(INITIAL_PARTICLE_COUNT * 3), []); 
   const colors = useMemo(() => new Float32Array(INITIAL_PARTICLE_COUNT * 3), []);
 
-  // Spatial Hash Arrays (Linked List in Array)
+  // Spatial Hash Arrays
   const hashTable = useMemo(() => new Int32Array(HASH_TABLE_SIZE), []);
   const nextParticle = useMemo(() => new Int32Array(INITIAL_PARTICLE_COUNT), []);
+
+  // Mouse Plane for Raycasting
+  const mousePlane = useMemo(() => new THREE.Plane(new THREE.Vector3(0, 0, 1), 0), []);
+  const mouseVec = useMemo(() => new THREE.Vector3(), []);
 
   // Initialize positions
   useEffect(() => {
@@ -158,6 +162,10 @@ const Particles = ({ currentState }: { currentState: ParticleState }) => {
     // Clamp delta to prevent explosion on tab switch
     const dt = Math.min(delta, 0.05);
 
+    // 0. Interaction: Update Mouse Repulsor Position
+    state.raycaster.setFromCamera(state.pointer, state.camera);
+    state.raycaster.ray.intersectPlane(mousePlane, mouseVec);
+
     // 1. Update Colors
     const targetColor = new THREE.Color(currentState.color);
     const currentColor = new THREE.Color().fromArray(colors, 0);
@@ -172,12 +180,10 @@ const Particles = ({ currentState }: { currentState: ParticleState }) => {
         const py = positions[i*3+1];
         const pz = positions[i*3+2];
         
-        // Simple hash function
         const ix = Math.floor(px / CELL_SIZE);
         const iy = Math.floor(py / CELL_SIZE);
         const iz = Math.floor(pz / CELL_SIZE);
         
-        // Large primes for hashing to minimize collisions
         const hash = ((ix * 73856093) ^ (iy * 19349663) ^ (iz * 83492791)) & (HASH_TABLE_SIZE - 1);
         
         nextParticle[i] = hashTable[hash];
@@ -201,17 +207,15 @@ const Particles = ({ currentState }: { currentState: ParticleState }) => {
       const ty = targets[i].y * currentState.expansion;
       const tz = targets[i].z * currentState.expansion;
 
-      // Rotate target based on rotationSpeed
+      // Rotate target
       const time = state.clock.elapsedTime * currentState.rotationSpeed;
       const cosT = Math.cos(time);
       const sinT = Math.sin(time);
-      // Rotate around Y
       const rtx = tx * cosT - tz * sinT;
       const rty = ty;
       const rtz = tx * sinT + tz * cosT;
 
-      // Spring force
-      const k = 2.5; // Slightly stiffer spring for better shape retention
+      const k = 2.0; // Spring stiffness
       const ax = (rtx - px) * k;
       const ay = (rty - py) * k;
       const az = (rtz - pz) * k;
@@ -220,8 +224,22 @@ const Particles = ({ currentState }: { currentState: ParticleState }) => {
       vy += ay * dt;
       vz += az * dt;
 
-      // --- Force: Particle-Particle Repulsion (Collisions) ---
-      // Check neighbors in spatial hash (3x3x3 grid centered on particle)
+      // --- Force: Mouse Repulsion ---
+      const dxm = px - mouseVec.x;
+      const dym = py - mouseVec.y;
+      const dzm = pz - mouseVec.z;
+      const distSqM = dxm*dxm + dym*dym + dzm*dzm;
+      // Mouse sphere radius 2.0
+      if (distSqM < 4.0) {
+          const distM = Math.sqrt(distSqM);
+          const forceM = (2.0 - distM) / distM;
+          // Strong repulsion
+          vx += dxm * forceM * 20.0 * dt;
+          vy += dym * forceM * 20.0 * dt;
+          vz += dzm * forceM * 20.0 * dt;
+      }
+
+      // --- Force: Particle-Particle Repulsion ---
       const cellX = Math.floor(px / CELL_SIZE);
       const cellY = Math.floor(py / CELL_SIZE);
       const cellZ = Math.floor(pz / CELL_SIZE);
@@ -232,7 +250,6 @@ const Particles = ({ currentState }: { currentState: ParticleState }) => {
              const h = (((cellX + dx) * 73856093) ^ ((cellY + dy) * 19349663) ^ ((cellZ + dz) * 83492791)) & (HASH_TABLE_SIZE - 1);
              let neighbor = hashTable[h];
              
-             // Traverse linked list
              while (neighbor !== -1) {
                 if (neighbor !== i) {
                     const nIdx = neighbor * 3;
@@ -241,15 +258,21 @@ const Particles = ({ currentState }: { currentState: ParticleState }) => {
                     const dz_p = pz - positions[nIdx+2];
                     const distSq = dx_p*dx_p + dy_p*dy_p + dz_p*dz_p;
                     
-                    if (distSq < COLLISION_RADIUS * COLLISION_RADIUS && distSq > 0.0001) {
+                    if (distSq < COLLISION_RADIUS * COLLISION_RADIUS && distSq > 0.00001) {
                         const dist = Math.sqrt(distSq);
-                        const force = (COLLISION_RADIUS - dist) / dist; // Penetration depth
+                        const force = (COLLISION_RADIUS - dist) / dist;
                         
-                        // Push apart
-                        const repulsion = 12.0; // Increased repulsion for bouncier effect
+                        // Push velocity
+                        const repulsion = 10.0; 
                         vx += dx_p * force * repulsion * dt;
                         vy += dy_p * force * repulsion * dt;
                         vz += dz_p * force * repulsion * dt;
+                        
+                        // Positional correction (prevents clumping)
+                        const correction = (COLLISION_RADIUS - dist) * 0.02;
+                        px += dx_p * correction;
+                        py += dy_p * correction;
+                        pz += dz_p * correction;
                     }
                 }
                 neighbor = nextParticle[neighbor];
@@ -259,7 +282,6 @@ const Particles = ({ currentState }: { currentState: ParticleState }) => {
       }
 
       // --- Collision: Central Obstacle (Sphere) ---
-      // Assume obstacle at (0,0,0) with radius OBSTACLE_RADIUS
       const distSqObs = px*px + py*py + pz*pz;
       const minDist = OBSTACLE_RADIUS + PARTICLE_RADIUS;
       if (distSqObs < minDist * minDist) {
@@ -273,35 +295,35 @@ const Particles = ({ currentState }: { currentState: ParticleState }) => {
           py = ny * minDist;
           pz = nz * minDist;
 
-          // Reflect velocity: V = V - 2(V.N)N
+          // Reflect velocity
           const dot = vx*nx + vy*ny + vz*nz;
-          vx = vx - 2 * dot * nx;
-          vy = vy - 2 * dot * ny;
-          vz = vz - 2 * dot * nz;
-
-          // Dampen slightly
-          vx *= 0.85; vy *= 0.85; vz *= 0.85;
+          if (dot < 0) { // Only reflect if moving towards
+             vx = vx - 1.5 * dot * nx; // 1.5 = some energy loss
+             vy = vy - 1.5 * dot * ny;
+             vz = vz - 1.5 * dot * nz;
+          }
       }
 
       // --- Collision: Floor Plane ---
       if (py < FLOOR_LEVEL + PARTICLE_RADIUS) {
           py = FLOOR_LEVEL + PARTICLE_RADIUS;
-          vy = -vy * 0.65; // Bounce with damping
-          vx *= 0.95; // Friction
-          vz *= 0.95;
+          if (vy < 0) {
+              vy = -vy * 0.7; // Bounce
+              vx *= 0.95; // Friction
+              vz *= 0.95;
+          }
       }
 
       // Apply Drag
-      vx *= 0.96;
-      vy *= 0.96;
-      vz *= 0.96;
+      vx *= 0.98;
+      vy *= 0.98;
+      vz *= 0.98;
 
       // Update positions
       px += vx * dt;
       py += vy * dt;
       pz += vz * dt;
 
-      // Store back
       positions[idx] = px;
       positions[idx+1] = py;
       positions[idx+2] = pz;
@@ -309,13 +331,12 @@ const Particles = ({ currentState }: { currentState: ParticleState }) => {
       velocities[idx+1] = vy;
       velocities[idx+2] = vz;
 
-      // Update color arrays
-      colors[idx] = currentColor.r + (Math.random() * 0.1);
-      colors[idx+1] = currentColor.g + (Math.random() * 0.1);
-      colors[idx+2] = currentColor.b + (Math.random() * 0.1);
+      // Color variation
+      colors[idx] = currentColor.r + Math.sin(time + px) * 0.1;
+      colors[idx+1] = currentColor.g + Math.cos(time + py) * 0.1;
+      colors[idx+2] = currentColor.b + Math.sin(time + pz) * 0.1;
     }
 
-    // Mark geometry for update
     pointsRef.current.geometry.attributes.position.needsUpdate = true;
     pointsRef.current.geometry.attributes.color.needsUpdate = true;
   });
@@ -352,47 +373,49 @@ const Particles = ({ currentState }: { currentState: ParticleState }) => {
 const Scene = ({ currentState }: { currentState: ParticleState }) => {
   return (
     <Canvas
-      camera={{ position: [0, 4, 16], fov: 50 }}
+      camera={{ position: [0, 4, 18], fov: 50 }}
       style={{ background: '#050505', height: '100vh', width: '100vw' }}
       gl={{ antialias: true }}
     >
       <ThreeAmbientLight intensity={0.4} />
       <ThreePointLight position={[10, 10, 10]} intensity={1} />
+      <ThreePointLight position={[-10, 5, -10]} intensity={0.5} color="#4c1d95" />
       
-      {/* The Central Collider Obstacle */}
+      {/* Central Collider Obstacle */}
       <Sphere args={[OBSTACLE_RADIUS, 32, 32]} position={[0, 0, 0]}>
          <ThreeMeshPhysicalMaterial 
-            roughness={0.1} 
-            transmission={0.9} 
-            thickness={2} 
+            roughness={0.0} 
+            transmission={0.95} 
+            thickness={1.5} 
             color="#ffffff" 
             transparent 
-            opacity={0.4}
+            opacity={0.3}
             side={THREE.DoubleSide}
+            clearcoat={1}
          />
       </Sphere>
 
-      {/* The Floor */}
+      {/* Floor */}
       <ThreeMesh position={[0, FLOOR_LEVEL, 0]} rotation={[-Math.PI / 2, 0, 0]}>
-          <ThreePlaneGeometry args={[50, 50]} />
+          <ThreePlaneGeometry args={[100, 100]} />
           <MeshReflectorMaterial
             blur={[300, 100]}
             resolution={1024}
             mixBlur={1}
-            mixStrength={60}
-            roughness={0.5}
+            mixStrength={80}
+            roughness={0.4}
             depthScale={1.2}
             minDepthThreshold={0.4}
             maxDepthThreshold={1.4}
-            color="#151515"
-            metalness={0.5}
-            mirror={1} // Just simple mirror prop as placeholder for reflector types
+            color="#101010"
+            metalness={0.6}
+            mirror={0.7}
           />
       </ThreeMesh>
 
       <Particles currentState={currentState} />
       <OrbitControls enableZoom={true} enablePan={false} autoRotate={false} minDistance={10} maxDistance={40} />
-      <ThreeFog attach="fog" args={['#050505', 10, 50]} />
+      <ThreeFog attach="fog" args={['#050505', 10, 60]} />
     </Canvas>
   );
 };
