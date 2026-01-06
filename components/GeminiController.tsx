@@ -73,6 +73,8 @@ const GeminiController: React.FC<GeminiControlProps> = ({ onUpdate, currentApiKe
           onmessage: async (message: LiveServerMessage) => {
             // Handle Tool Calls (The core logic)
             if (message.toolCall) {
+              const responses = [];
+              
               for (const fc of message.toolCall.functionCalls) {
                 if (fc.name === 'updateVisualization') {
                   const args = fc.args as any;
@@ -87,17 +89,22 @@ const GeminiController: React.FC<GeminiControlProps> = ({ onUpdate, currentApiKe
                   
                   onUpdate(updates);
 
-                  // Send success response back to keep model happy
-                  sessionPromise.then(session => {
-                      session.sendToolResponse({
-                          functionResponses: {
-                              id: fc.id,
-                              name: fc.name,
-                              response: { result: "ok" }
-                          }
-                      });
+                  // Add to responses array
+                  responses.push({
+                      id: fc.id,
+                      name: fc.name,
+                      response: { result: "ok" }
                   });
                 }
+              }
+
+              // Send all responses back in one message if any tools were processed
+              if (responses.length > 0) {
+                  sessionPromise.then(session => {
+                      session.sendToolResponse({
+                          functionResponses: responses
+                      });
+                  });
               }
             }
           },

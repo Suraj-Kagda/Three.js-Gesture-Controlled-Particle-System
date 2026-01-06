@@ -1,6 +1,6 @@
 import { ParticleShape } from './types';
 
-export const INITIAL_PARTICLE_COUNT = 4000;
+export const INITIAL_PARTICLE_COUNT = 1200;
 
 export const DEFAULT_STATE = {
   shape: ParticleShape.SPHERE,

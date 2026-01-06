@@ -1,11 +1,31 @@
 import React, { useRef, useMemo, useEffect } from 'react';
 import { Canvas, useFrame } from '@react-three/fiber';
-import { OrbitControls } from '@react-three/drei';
+import { OrbitControls, Sphere, Plane, MeshReflectorMaterial } from '@react-three/drei';
 import * as THREE from 'three';
 import { ParticleShape, ParticleState } from '../types';
 import { INITIAL_PARTICLE_COUNT } from '../constants';
 
-// Math helpers for shapes
+// Workaround for missing JSX.IntrinsicElements definitions in the current environment
+const ThreePoints = 'points' as any;
+const ThreeBufferGeometry = 'bufferGeometry' as any;
+const ThreeBufferAttribute = 'bufferAttribute' as any;
+const ThreePointsMaterial = 'pointsMaterial' as any;
+const ThreeAmbientLight = 'ambientLight' as any;
+const ThreePointLight = 'pointLight' as any;
+const ThreeMeshPhysicalMaterial = 'meshPhysicalMaterial' as any;
+const ThreeMesh = 'mesh' as any;
+const ThreePlaneGeometry = 'planeGeometry' as any;
+const ThreeFog = 'fog' as any;
+
+// --- Configuration ---
+const PARTICLE_RADIUS = 0.15;
+const COLLISION_RADIUS = PARTICLE_RADIUS * 2.2; // Slightly larger for easier collisions
+const OBSTACLE_RADIUS = 2.5;
+const FLOOR_LEVEL = -5.0;
+const HASH_TABLE_SIZE = 4096; // Power of 2
+const CELL_SIZE = 1.0;
+
+// --- Math Helpers for Shapes ---
 const getSpherePoint = (r: number) => {
   const theta = Math.random() * Math.PI * 2;
   const phi = Math.acos(2 * Math.random() - 1);
@@ -25,19 +45,15 @@ const getCubePoint = (size: number) => {
 };
 
 const getHeartPoint = (scale: number) => {
-  // Approximate 3D heart
   let x, y, z;
-  // Rejection sampling for solid heart
   while (true) {
     x = (Math.random() - 0.5) * 4;
     y = (Math.random() - 0.5) * 4;
     z = (Math.random() - 0.5) * 4;
-    
-    // Heart equation
     const a = x*x + 2.25*y*y + z*z - 1;
     if (a*a*a - x*x*z*z*z - 0.1125*y*y*z*z*z <= 0) break;
   }
-  return new THREE.Vector3(x * scale, z * scale, y * scale); // Swap Y/Z for upright
+  return new THREE.Vector3(x * scale, z * scale, y * scale);
 };
 
 const getFlowerPoint = (scale: number) => {
@@ -53,10 +69,8 @@ const getFlowerPoint = (scale: number) => {
 
 const getSaturnPoint = (scale: number) => {
   if (Math.random() > 0.4) {
-    // Planet
     return getSpherePoint(scale * 0.6);
   } else {
-    // Ring
     const angle = Math.random() * Math.PI * 2;
     const distance = scale * (1.2 + Math.random() * 0.8);
     return new THREE.Vector3(
@@ -73,8 +87,6 @@ const getDNAPoint = (scale: number) => {
   const x = Math.cos(t + strand * Math.PI) * scale * 0.5;
   const z = Math.sin(t + strand * Math.PI) * scale * 0.5;
   const y = (t - Math.PI * 4) * scale * 0.2;
-  
-  // Add some volume
   return new THREE.Vector3(
     x + (Math.random() - 0.5) * 0.2,
     y,
@@ -83,126 +95,304 @@ const getDNAPoint = (scale: number) => {
 };
 
 const getFireworkPoint = (scale: number) => {
-    // Explosion look
     const p = getSpherePoint(scale);
-    // Push particles outward exponentially based on random factor to create trails
     const len = p.length();
     const push = Math.pow(Math.random(), 3) * scale * 2;
     return p.normalize().multiplyScalar(len + push);
 };
 
-
+// --- Physics Particle Component ---
 const Particles = ({ currentState }: { currentState: ParticleState }) => {
   const pointsRef = useRef<THREE.Points>(null);
   
-  // Store target positions for each shape to avoid re-calculating constantly
-  // We calculate "home" positions for each particle for each shape type.
-  const particleData = useMemo(() => {
-    const particles = [];
-    for (let i = 0; i < INITIAL_PARTICLE_COUNT; i++) {
-      particles.push({
-        [ParticleShape.SPHERE]: getSpherePoint(4),
-        [ParticleShape.CUBE]: getCubePoint(6),
-        [ParticleShape.HEART]: getHeartPoint(3),
-        [ParticleShape.FLOWER]: getFlowerPoint(4),
-        [ParticleShape.SATURN]: getSaturnPoint(4),
-        [ParticleShape.DNA]: getDNAPoint(4),
-        [ParticleShape.FIREWORK]: getFireworkPoint(4),
-        current: new THREE.Vector3(0, 0, 0),
-      });
-    }
-    return particles;
+  // Precompute target shapes
+  const shapeTargets = useMemo(() => {
+    const targets: Record<string, THREE.Vector3[]> = {};
+    Object.values(ParticleShape).forEach(shape => {
+      targets[shape] = [];
+      for (let i = 0; i < INITIAL_PARTICLE_COUNT; i++) {
+        let pt;
+        switch(shape) {
+          case ParticleShape.SPHERE: pt = getSpherePoint(4); break;
+          case ParticleShape.CUBE: pt = getCubePoint(6); break;
+          case ParticleShape.HEART: pt = getHeartPoint(3); break;
+          case ParticleShape.FLOWER: pt = getFlowerPoint(4); break;
+          case ParticleShape.SATURN: pt = getSaturnPoint(4); break;
+          case ParticleShape.DNA: pt = getDNAPoint(4); break;
+          case ParticleShape.FIREWORK: pt = getFireworkPoint(4); break;
+          default: pt = new THREE.Vector3();
+        }
+        targets[shape].push(pt);
+      }
+    });
+    return targets;
   }, []);
 
-  // Geometry attributes
+  // Physics State Arrays
   const positions = useMemo(() => new Float32Array(INITIAL_PARTICLE_COUNT * 3), []);
+  const velocities = useMemo(() => new Float32Array(INITIAL_PARTICLE_COUNT * 3), []); // vx, vy, vz
   const colors = useMemo(() => new Float32Array(INITIAL_PARTICLE_COUNT * 3), []);
-  
-  // Update loop
+
+  // Spatial Hash Arrays (Linked List in Array)
+  const hashTable = useMemo(() => new Int32Array(HASH_TABLE_SIZE), []);
+  const nextParticle = useMemo(() => new Int32Array(INITIAL_PARTICLE_COUNT), []);
+
+  // Initialize positions
+  useEffect(() => {
+    const initialTargets = shapeTargets[ParticleShape.SPHERE];
+    for (let i = 0; i < INITIAL_PARTICLE_COUNT; i++) {
+      positions[i * 3] = initialTargets[i].x;
+      positions[i * 3 + 1] = initialTargets[i].y;
+      positions[i * 3 + 2] = initialTargets[i].z;
+      // Random initial velocities
+      velocities[i * 3] = (Math.random() - 0.5) * 0.1;
+      velocities[i * 3 + 1] = (Math.random() - 0.5) * 0.1;
+      velocities[i * 3 + 2] = (Math.random() - 0.5) * 0.1;
+    }
+  }, [shapeTargets, positions, velocities]);
+
+  // Physics Loop
   useFrame((state, delta) => {
     if (!pointsRef.current) return;
+    
+    // Clamp delta to prevent explosion on tab switch
+    const dt = Math.min(delta, 0.05);
 
-    // Smooth color transition
+    // 1. Update Colors
     const targetColor = new THREE.Color(currentState.color);
-    const currentColor = new THREE.Color().fromArray(colors, 0); // Sample first particle
+    const currentColor = new THREE.Color().fromArray(colors, 0);
     currentColor.lerp(targetColor, 0.05);
-
-    // Rotation
-    pointsRef.current.rotation.y += delta * currentState.rotationSpeed;
-    pointsRef.current.rotation.z += delta * (currentState.rotationSpeed * 0.5);
-
+    
+    // 2. Spatial Hash Reset
+    hashTable.fill(-1);
+    
+    // 3. Populate Spatial Hash
     for (let i = 0; i < INITIAL_PARTICLE_COUNT; i++) {
-      const data = particleData[i];
-      const targetBase = data[currentState.shape];
-      
-      // Apply expansion
-      const target = targetBase.clone().multiplyScalar(currentState.expansion);
-      
-      // Lerp position
-      data.current.lerp(target, 0.05); // Smooth transition speed
-
-      // Update position array
-      positions[i * 3] = data.current.x;
-      positions[i * 3 + 1] = data.current.y;
-      positions[i * 3 + 2] = data.current.z;
-
-      // Update color array (flat color for all for now, or could vary)
-      colors[i * 3] = currentColor.r;
-      colors[i * 3 + 1] = currentColor.g;
-      colors[i * 3 + 2] = currentColor.b;
-      
-      // Add a little twinkle/noise to color
-      if (Math.random() > 0.95) {
-           colors[i * 3] += 0.2;
-           colors[i * 3 + 1] += 0.2;
-           colors[i * 3 + 2] += 0.2;
-      }
+        const px = positions[i*3];
+        const py = positions[i*3+1];
+        const pz = positions[i*3+2];
+        
+        // Simple hash function
+        const ix = Math.floor(px / CELL_SIZE);
+        const iy = Math.floor(py / CELL_SIZE);
+        const iz = Math.floor(pz / CELL_SIZE);
+        
+        // Large primes for hashing to minimize collisions
+        const hash = ((ix * 73856093) ^ (iy * 19349663) ^ (iz * 83492791)) & (HASH_TABLE_SIZE - 1);
+        
+        nextParticle[i] = hashTable[hash];
+        hashTable[hash] = i;
     }
 
+    // 4. Update Physics
+    const targets = shapeTargets[currentState.shape];
+    
+    for (let i = 0; i < INITIAL_PARTICLE_COUNT; i++) {
+      const idx = i * 3;
+      let px = positions[idx];
+      let py = positions[idx+1];
+      let pz = positions[idx+2];
+      let vx = velocities[idx];
+      let vy = velocities[idx+1];
+      let vz = velocities[idx+2];
+
+      // --- Force: Attraction to Target Shape ---
+      const tx = targets[i].x * currentState.expansion;
+      const ty = targets[i].y * currentState.expansion;
+      const tz = targets[i].z * currentState.expansion;
+
+      // Rotate target based on rotationSpeed
+      const time = state.clock.elapsedTime * currentState.rotationSpeed;
+      const cosT = Math.cos(time);
+      const sinT = Math.sin(time);
+      // Rotate around Y
+      const rtx = tx * cosT - tz * sinT;
+      const rty = ty;
+      const rtz = tx * sinT + tz * cosT;
+
+      // Spring force
+      const k = 2.5; // Slightly stiffer spring for better shape retention
+      const ax = (rtx - px) * k;
+      const ay = (rty - py) * k;
+      const az = (rtz - pz) * k;
+
+      vx += ax * dt;
+      vy += ay * dt;
+      vz += az * dt;
+
+      // --- Force: Particle-Particle Repulsion (Collisions) ---
+      // Check neighbors in spatial hash (3x3x3 grid centered on particle)
+      const cellX = Math.floor(px / CELL_SIZE);
+      const cellY = Math.floor(py / CELL_SIZE);
+      const cellZ = Math.floor(pz / CELL_SIZE);
+
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dz = -1; dz <= 1; dz++) {
+             const h = (((cellX + dx) * 73856093) ^ ((cellY + dy) * 19349663) ^ ((cellZ + dz) * 83492791)) & (HASH_TABLE_SIZE - 1);
+             let neighbor = hashTable[h];
+             
+             // Traverse linked list
+             while (neighbor !== -1) {
+                if (neighbor !== i) {
+                    const nIdx = neighbor * 3;
+                    const dx_p = px - positions[nIdx];
+                    const dy_p = py - positions[nIdx+1];
+                    const dz_p = pz - positions[nIdx+2];
+                    const distSq = dx_p*dx_p + dy_p*dy_p + dz_p*dz_p;
+                    
+                    if (distSq < COLLISION_RADIUS * COLLISION_RADIUS && distSq > 0.0001) {
+                        const dist = Math.sqrt(distSq);
+                        const force = (COLLISION_RADIUS - dist) / dist; // Penetration depth
+                        
+                        // Push apart
+                        const repulsion = 12.0; // Increased repulsion for bouncier effect
+                        vx += dx_p * force * repulsion * dt;
+                        vy += dy_p * force * repulsion * dt;
+                        vz += dz_p * force * repulsion * dt;
+                    }
+                }
+                neighbor = nextParticle[neighbor];
+             }
+          }
+        }
+      }
+
+      // --- Collision: Central Obstacle (Sphere) ---
+      // Assume obstacle at (0,0,0) with radius OBSTACLE_RADIUS
+      const distSqObs = px*px + py*py + pz*pz;
+      const minDist = OBSTACLE_RADIUS + PARTICLE_RADIUS;
+      if (distSqObs < minDist * minDist) {
+          const dist = Math.sqrt(distSqObs);
+          const nx = px / dist;
+          const ny = py / dist;
+          const nz = pz / dist;
+
+          // Project out
+          px = nx * minDist;
+          py = ny * minDist;
+          pz = nz * minDist;
+
+          // Reflect velocity: V = V - 2(V.N)N
+          const dot = vx*nx + vy*ny + vz*nz;
+          vx = vx - 2 * dot * nx;
+          vy = vy - 2 * dot * ny;
+          vz = vz - 2 * dot * nz;
+
+          // Dampen slightly
+          vx *= 0.85; vy *= 0.85; vz *= 0.85;
+      }
+
+      // --- Collision: Floor Plane ---
+      if (py < FLOOR_LEVEL + PARTICLE_RADIUS) {
+          py = FLOOR_LEVEL + PARTICLE_RADIUS;
+          vy = -vy * 0.65; // Bounce with damping
+          vx *= 0.95; // Friction
+          vz *= 0.95;
+      }
+
+      // Apply Drag
+      vx *= 0.96;
+      vy *= 0.96;
+      vz *= 0.96;
+
+      // Update positions
+      px += vx * dt;
+      py += vy * dt;
+      pz += vz * dt;
+
+      // Store back
+      positions[idx] = px;
+      positions[idx+1] = py;
+      positions[idx+2] = pz;
+      velocities[idx] = vx;
+      velocities[idx+1] = vy;
+      velocities[idx+2] = vz;
+
+      // Update color arrays
+      colors[idx] = currentColor.r + (Math.random() * 0.1);
+      colors[idx+1] = currentColor.g + (Math.random() * 0.1);
+      colors[idx+2] = currentColor.b + (Math.random() * 0.1);
+    }
+
+    // Mark geometry for update
     pointsRef.current.geometry.attributes.position.needsUpdate = true;
     pointsRef.current.geometry.attributes.color.needsUpdate = true;
   });
 
   return (
-    <points ref={pointsRef}>
-      <bufferGeometry>
-        <bufferAttribute
+    <ThreePoints ref={pointsRef}>
+      <ThreeBufferGeometry>
+        <ThreeBufferAttribute
           attach="attributes-position"
           count={INITIAL_PARTICLE_COUNT}
           array={positions}
           itemSize={3}
         />
-        <bufferAttribute
+        <ThreeBufferAttribute
           attach="attributes-color"
           count={INITIAL_PARTICLE_COUNT}
           array={colors}
           itemSize={3}
         />
-      </bufferGeometry>
-      <pointsMaterial
-        size={0.12}
+      </ThreeBufferGeometry>
+      <ThreePointsMaterial
+        size={0.15}
         vertexColors
         transparent
-        opacity={0.8}
+        opacity={0.9}
         sizeAttenuation
         blending={THREE.AdditiveBlending}
         depthWrite={false}
       />
-    </points>
+    </ThreePoints>
   );
 };
 
 const Scene = ({ currentState }: { currentState: ParticleState }) => {
   return (
     <Canvas
-      camera={{ position: [0, 0, 15], fov: 60 }}
-      style={{ background: 'black', height: '100vh', width: '100vw' }}
+      camera={{ position: [0, 4, 16], fov: 50 }}
+      style={{ background: '#050505', height: '100vh', width: '100vw' }}
       gl={{ antialias: true }}
     >
-      <ambientLight intensity={0.5} />
+      <ThreeAmbientLight intensity={0.4} />
+      <ThreePointLight position={[10, 10, 10]} intensity={1} />
+      
+      {/* The Central Collider Obstacle */}
+      <Sphere args={[OBSTACLE_RADIUS, 32, 32]} position={[0, 0, 0]}>
+         <ThreeMeshPhysicalMaterial 
+            roughness={0.1} 
+            transmission={0.9} 
+            thickness={2} 
+            color="#ffffff" 
+            transparent 
+            opacity={0.4}
+            side={THREE.DoubleSide}
+         />
+      </Sphere>
+
+      {/* The Floor */}
+      <ThreeMesh position={[0, FLOOR_LEVEL, 0]} rotation={[-Math.PI / 2, 0, 0]}>
+          <ThreePlaneGeometry args={[50, 50]} />
+          <MeshReflectorMaterial
+            blur={[300, 100]}
+            resolution={1024}
+            mixBlur={1}
+            mixStrength={60}
+            roughness={0.5}
+            depthScale={1.2}
+            minDepthThreshold={0.4}
+            maxDepthThreshold={1.4}
+            color="#151515"
+            metalness={0.5}
+            mirror={1} // Just simple mirror prop as placeholder for reflector types
+          />
+      </ThreeMesh>
+
       <Particles currentState={currentState} />
-      <OrbitControls enableZoom={false} enablePan={false} autoRotate={false} />
-      <fog attach="fog" args={['black', 10, 30]} />
+      <OrbitControls enableZoom={true} enablePan={false} autoRotate={false} minDistance={10} maxDistance={40} />
+      <ThreeFog attach="fog" args={['#050505', 10, 50]} />
     </Canvas>
   );
 };
